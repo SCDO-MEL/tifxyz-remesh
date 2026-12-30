@@ -102,13 +102,20 @@ def distance_to_surface(points: np.ndarray, xyz: np.ndarray, valid: np.ndarray, 
     V, F, _ = build_triangulation(xyz, valid, tear_factor=np.inf)
     cent = V[F].mean(axis=1)
     tree = cKDTree(cent)
-    _, idx = tree.query(points, k=min(k, len(F)))
-    idx = np.atleast_2d(idx)
+    kk_max = min(k, len(F))
     best = np.full(len(points), np.inf)
-    for kk in range(idx.shape[1]):
-        f = F[idx[:, kk]]
-        Q = _closest_on_triangles(points, V[f[:, 0]], V[f[:, 1]], V[f[:, 2]])
-        best = np.minimum(best, np.linalg.norm(points - Q, axis=-1))
+    chunk = 100_000
+    for start in range(0, len(points), chunk):
+        pts = points[start : start + chunk]
+        _, idx = tree.query(pts, k=kk_max)
+        if kk_max == 1:
+            idx = idx[:, None]
+        b = np.full(len(pts), np.inf)
+        for kk in range(idx.shape[1]):
+            f = F[idx[:, kk]]
+            Q = _closest_on_triangles(pts, V[f[:, 0]], V[f[:, 1]], V[f[:, 2]])
+            b = np.minimum(b, np.linalg.norm(pts - Q, axis=-1))
+        best[start : start + chunk] = b
     return best
 
 

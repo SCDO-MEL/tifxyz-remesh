@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -12,9 +11,11 @@ import numpy as np
 from .io import TifxyzSurface, read_tifxyz, write_tifxyz
 from .metrics import grid_metrics
 from .mesh import arap_parameterize, build_triangulation
-from .sample import interpolate_on_lattice
+from .sample import rasterize_on_lattice
 
 __all__ = ["RemeshResult", "remesh_surface", "remesh_directory", "choose_step", "is_uniform"]
+
+VERSION = "0.2.0"
 
 
 @dataclass
@@ -28,16 +29,7 @@ class RemeshResult:
 
 
 def choose_step(surface: TifxyzSurface, step: float | None, step_mode: str) -> tuple[float, str]:
-    """Pick the target spacing in voxels.
-
-    ``step_mode``:
-    * ``"declared"``: ``1 / scale`` from ``meta.json`` (geometric mean of both axes).
-    * ``"measured"``: median edge length of the input grid.
-    * ``"auto"`` (default): declared, unless the measured median spacing differs from it
-      by more than 1.5x (the mesh lives in a different voxel frame than its scale
-      claims, e.g. some PHerc0814 ``tifxyz_flattened`` meshes at ~78 vx with scale 0.05);
-      then the measured spacing is used so the output keeps the input resolution.
-    """
+    """Pick the target spacing in voxels."""
     if step is not None:
         return float(step), "user"
     declared = float(np.sqrt(surface.step[0] * surface.step[1]))
@@ -83,11 +75,7 @@ def is_uniform(
     min_within_10pct: float = 0.98,
     max_angle_dev_deg: float = 1.0,
 ) -> tuple[bool, dict[str, Any]]:
-    """Whether ``surface`` is already equidistant and orthogonal at spacing ``step``.
-
-    True when at least ``min_within_10pct`` of grid edges are within +/-10% of ``step``
-    and the median corner-angle deviation from 90 degrees is below ``max_angle_dev_deg``.
-    """
+    """Whether surface is already equidistant and orthogonal at spacing step."""
     m = grid_metrics(surface.xyz, surface.valid, step)
     ok = bool(m["within_10pct"] >= min_within_10pct and m["angle_dev_median_deg"] < max_angle_dev_deg)
     return ok, {"within_10pct": m["within_10pct"], "angle_dev_median_deg": m["angle_dev_median_deg"]}
@@ -106,12 +94,7 @@ def remesh_surface(
     uniform_within_10pct: float = 0.98,
     uniform_angle_deg: float = 1.0,
 ) -> RemeshResult:
-    """Re-grid ``surface`` onto a near-isometric grid with spacing ``step`` voxels.
-
-    Vertices of the output are barycentric interpolations of the input triangles, so
-    they lie exactly on the piecewise-linear input surface. Disconnected pieces keep
-    their relative placement because every piece is sampled on one common lattice.
-    """
+    """Re-grid surface onto a regular near-isometric lattice at spacing step."""
     t0 = time.perf_counter()
     target, step_source = choose_step(surface, step, step_mode)
     if skip_if_uniform:
@@ -122,7 +105,7 @@ def remesh_surface(
             meta = dict(surface.meta)
             meta["remesh"] = {
                 "tool": "tifxyz-remesh",
-                "version": "0.1.0",
+                "version": VERSION,
                 "source": str(surface.path) if surface.path else None,
                 "source_scale": list(surface.scale),
                 "target_step_vx": target,
@@ -151,40 +134,40 @@ def remesh_surface(
                 step=target,
                 info=info,
             )
+
     V, F, UV0 = build_triangulation(surface.xyz, surface.valid, tear_factor=tear_factor)
-    # start from grid indices scaled to voxels so pinned vertices of disconnected
-    # components keep their relative placement during ARAP
     uv_scale = _median_spacing(surface.xyz, surface.valid)
     UV0 = UV0 * uv_scale
     if len(F) == 0:
         raise ValueError("surface has no valid quads")
     t_tri = time.perf_counter()
+
     U, pinfo = arap_parameterize(V, F, UV0, iterations=iterations)
+    del UV0
     t_arap = time.perf_counter()
 
-    # common lattice: origin at min UV, spacing = target
-    umin, vmin = U.min(axis=0)
-    umax, vmax = U.max(axis=0)
+    umin = float(U[:, 0].min())
+    vmin = float(U[:, 1].min())
+    umax = float(U[:, 0].max())
+    vmax = float(U[:, 1].max())
     cols = int(np.floor((umax - umin) / target)) + 1
     rows = int(np.floor((vmax - vmin) / target)) + 1
     if rows * cols > 200_000_000:
         raise ValueError(f"output grid too large: {rows}x{cols}")
-    gu = umin + np.arange(cols) * target
-    gv = vmin + np.arange(rows) * target
-    GU, GV = np.meshgrid(gu, gv)
 
-    out = np.full((rows, cols, 3), -1.0)
+    out = np.full((rows, cols, 3), -1.0, dtype=np.float32)
     ok = np.zeros((rows, cols), dtype=bool)
     lab = _component_triangles(F, len(V))
     tri_comp = lab[F[:, 0]]
-    comps = np.unique(tri_comp)
-    comps = sorted(comps, key=lambda c: -int((tri_comp == c).sum()))
+    comps, comp_counts = np.unique(tri_comp, return_counts=True)
+    comps = comps[np.argsort(-comp_counts)]
+
     overlap_points = 0
     kept_components = 0
     shifted_components = 0
-    sampler_methods: set[str] = set()
     placed_boxes: list[tuple[float, float, float, float]] = []
     gap = 3.0 * target
+
     for c in comps:
         fm = tri_comp == c
         Fc = F[fm]
@@ -197,47 +180,46 @@ def remesh_surface(
         if keep_largest_only and kept_components > 0:
             break
         used = np.unique(Fc)
-        # ARAP can unfold a piece beyond its original grid extent, so a smaller
-        # piece may land on top of an already placed one. Move such a piece to the
-        # right of everything placed so far, separated by an invalid gap, instead
-        # of letting the two pieces share lattice cells.
-        bu0, bv0 = U[used].min(axis=0)
-        bu1, bv1 = U[used].max(axis=0)
-        def _hits(x0, y0, x1, y1):
-            return any(not (x1 + gap < a0 or x0 - gap > a1 or y1 + gap < b0 or y0 - gap > b1)
-                       for a0, b0, a1, b1 in placed_boxes)
+        bu0 = float(U[used, 0].min())
+        bv0 = float(U[used, 1].min())
+        bu1 = float(U[used, 0].max())
+        bv1 = float(U[used, 1].max())
+
+        def _hits(x0: float, y0: float, x1: float, y1: float) -> bool:
+            return any(
+                not (x1 + gap < a0 or x0 - gap > a1 or y1 + gap < b0 or y0 - gap > b1)
+                for a0, b0, a1, b1 in placed_boxes
+            )
+
         if placed_boxes and _hits(bu0, bv0, bu1, bv1):
             right = max(b[2] for b in placed_boxes) + gap
-            U = U.copy()
-            U[used, 0] += right - bu0
-            bu1 = bu1 + (right - bu0)
+            shift = right - bu0
+            U[used, 0] += shift
+            bu1 += shift
             bu0 = right
             shifted_components += 1
-            umax = U[:, 0].max()
-            cols = int(np.floor((umax - umin) / target)) + 1
-            gu = umin + np.arange(cols) * target
-            GU, GV = np.meshgrid(gu, gv)
-            if cols > ok.shape[1]:
-                pad = cols - ok.shape[1]
-                out = np.pad(out, ((0, 0), (0, pad), (0, 0)), constant_values=-1.0)
-                ok = np.pad(ok, ((0, 0), (0, pad)), constant_values=False)
-            if rows * cols > 200_000_000:
-                raise ValueError(f"output grid too large: {rows}x{cols}")
+            if bu1 > umax:
+                umax = bu1
+                new_cols = int(np.floor((umax - umin) / target)) + 1
+                if new_cols > cols:
+                    if rows * new_cols > 200_000_000:
+                        raise ValueError(f"output grid too large: {rows}x{new_cols}")
+                    pad = new_cols - cols
+                    out = np.pad(out, ((0, 0), (0, pad), (0, 0)), constant_values=-1.0)
+                    ok = np.pad(ok, ((0, 0), (0, pad)), constant_values=False)
+                    cols = new_cols
         placed_boxes.append((bu0, bv0, bu1, bv1))
-        remap = -np.ones(len(V), dtype=np.int64)
-        remap[used] = np.arange(len(used))
-        # restrict evaluation to the component bounding box
-        c0 = max(int(np.searchsorted(gu, U[used, 0].min()) - 1), 0)
-        c1 = min(int(np.searchsorted(gu, U[used, 0].max()) + 2), cols)
-        r0 = max(int(np.searchsorted(gv, U[used, 1].min()) - 1), 0)
-        r1 = min(int(np.searchsorted(gv, U[used, 1].max()) + 2), rows)
+
+        c0 = max(int(np.floor((bu0 - umin) / target)) - 1, 0)
+        c1 = min(int(np.ceil((bu1 - umin) / target)) + 2, cols)
+        r0 = max(int(np.floor((bv0 - vmin) / target)) - 1, 0)
+        r1 = min(int(np.ceil((bv1 - vmin) / target)) + 2, rows)
         if c1 <= c0 or r1 <= r0:
             continue
-        Q = np.stack([GU[r0:r1, c0:c1].ravel(), GV[r0:r1, c0:c1].ravel()], axis=-1)
-        P, good, method = interpolate_on_lattice(U[used], remap[Fc], V[used], Q)
-        sampler_methods.add(method)
-        P = P.reshape(r1 - r0, c1 - c0, 3)
-        good = good.reshape(r1 - r0, c1 - c0) & (np.nan_to_num(P[..., 2], nan=-1.0) > 0)
+
+        P, good = rasterize_on_lattice(
+            U, Fc, V, umin + c0 * target, vmin + r0 * target, target, r1 - r0, c1 - c0
+        )
         sub_ok = ok[r0:r1, c0:c1]
         overlap_points += int((good & sub_ok).sum())
         new = good & ~sub_ok
@@ -246,25 +228,24 @@ def remesh_surface(
         kept_components += 1
     t_sample = time.perf_counter()
 
-    # crop empty border
     if ok.any():
         rs = np.where(ok.any(axis=1))[0]
         cs = np.where(ok.any(axis=0))[0]
         out = out[rs[0] : rs[-1] + 1, cs[0] : cs[-1] + 1]
         ok = ok[rs[0] : rs[-1] + 1, cs[0] : cs[-1] + 1]
-    out = np.where(ok[..., None], out, -1.0)
+    out = np.where(ok[..., None], out, np.float32(-1.0))
 
     meta = dict(surface.meta)
     for k in ("area_vx2", "area_cm2"):
         meta.pop(k, None)
     meta["remesh"] = {
         "tool": "tifxyz-remesh",
-        "version": "0.1.0",
+        "version": VERSION,
         "source": str(surface.path) if surface.path else None,
         "source_scale": list(surface.scale),
         "target_step_vx": target,
         "step_source": step_source,
-        "method": "ARAP parameterization + barycentric resampling on input triangles",
+        "method": "ARAP parameterization + barycentric rasterization on input triangles",
     }
     if "uuid" in meta:
         meta["uuid"] = f"{meta['uuid']}_remesh"
@@ -278,7 +259,7 @@ def remesh_surface(
         "output_valid": int(ok.sum()),
         "components": int(len(comps)),
         "components_kept": kept_components,
-        "sampler": sorted(sampler_methods),
+        "sampler": ["rasterize"],
         "overlap_lattice_points": overlap_points,
         "shifted_components": shifted_components,
         "arap": pinfo,
